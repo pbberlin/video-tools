@@ -11,7 +11,8 @@ instead right-click on the video `copy video URL`
 hosted on [github.com](https://github.com/yt-dlp/yt-dlp)
 
 ```bash
-pip install yt-dlp    --upgrade
+uv pip install --system --upgrade --break-system-packages  pillow
+uv pip install --system --upgrade --break-system-packages  yt-dlp
 ```
 
 * Put the the scripts `yt.bat`, `yt1.bat`, `yt2.bat` into your `c:\windows` directory.  
