@@ -38,6 +38,9 @@ shopt -s nullglob nocaseglob
 
 
 for fn in "${dir}"/*.mkv ; do
+        # skip converted
+        [[ "$fn" == *-reenc.* ]] && continue
+
         baseName="${fn%.*}"
         outf="${baseName}-reenc.mkv"
 

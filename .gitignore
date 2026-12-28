@@ -1,3 +1,4 @@
 dupes.json
+.vscode/**
 **/__pycache__
 tmp-**
