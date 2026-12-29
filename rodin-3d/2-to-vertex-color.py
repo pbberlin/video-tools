@@ -1,6 +1,7 @@
 # converting textured rigged glb into untextured vertex-colored glb without blender
 # uv pip install --system --break-system-packages pygltflib numpy pillow
 
+import base64
 import io
 import sys
 from   pathlib   import Path
@@ -39,7 +40,12 @@ LST_STRIP_EXT = [
 
 
 # reading strided or tightly packed accessor into contiguous numpy array
-def readAccessor(gltf: pygltflib.GLTF2, blob: bytes, accIdx: int) -> np.ndarray:
+def readAccessor(
+    gltf:            pygltflib.GLTF2,
+    blob:            bytes,
+    accIdx:          int,
+    applyNormalized: bool = False,
+) -> np.ndarray:
     acc     = gltf.accessors[accIdx]
     bv      = gltf.bufferViews[acc.bufferView]
     dtype   = np.dtype(DCT_DTYPE[acc.componentType])
@@ -59,15 +65,26 @@ def readAccessor(gltf: pygltflib.GLTF2, blob: bytes, accIdx: int) -> np.ndarray:
             offset=offAll,
             strides=(stride,),
         ).copy()
-        return arr
+    else:
+        arr = np.ndarray(
+            shape=(acc.count, cntComp),
+            dtype=dtype,
+            buffer=blob,
+            offset=offAll,
+            strides=(stride, szItem),
+        ).copy()
 
-    arr = np.ndarray(
-        shape=(acc.count, cntComp),
-        dtype=dtype,
-        buffer=blob,
-        offset=offAll,
-        strides=(stride, szItem),
-    ).copy()
+    # dequantizing normalized integer uvs back into [0, 1] float range
+    if applyNormalized and acc.normalized:
+        if acc.componentType == 5121:
+            return arr.astype(np.float32) / 255.0
+        if acc.componentType == 5123:
+            return arr.astype(np.float32) / 65535.0
+        if acc.componentType == 5120:
+            return np.maximum(arr.astype(np.float32) / 127.0, -1.0)
+        if acc.componentType == 5122:
+            return np.maximum(arr.astype(np.float32) / 32767.0, -1.0)
+
     return arr
 
 
@@ -81,29 +98,9 @@ def srgbToLinear(arrSrgb: np.ndarray) -> np.ndarray:
     return arrLin.astype(np.float32)
 
 
-# extracting linear rgb image array and linear baseColorFactor from material
-def extractMaterialColor(
-    gltf:   pygltflib.GLTF2,
-    blob:   bytes,
-    matIdx: int | None
-) -> tuple[np.ndarray | None, np.ndarray]:
-    arrFactor = np.array([1.0, 1.0, 1.0], dtype=np.float32)
-    if matIdx is None or not gltf.materials:
-        return None, arrFactor
-
-    mat = gltf.materials[matIdx]
-    pbr = mat.pbrMetallicRoughness
-    if pbr is None:
-        return None, arrFactor
-
-    if pbr.baseColorFactor and len(pbr.baseColorFactor) >= 3:
-        arrFactor = np.array(pbr.baseColorFactor[:3], dtype=np.float32)
-
-    texInfo = pbr.baseColorTexture
-    if texInfo is None:
-        return None, arrFactor
-
-    tex = gltf.textures[texInfo.index]
+# decoding gltf image bytes from binary bufferview or embedded data uri
+def decodeGltfImage(gltf: pygltflib.GLTF2, blob: bytes, texIdx: int) -> np.ndarray | None:
+    tex    = gltf.textures[texIdx]
     imgIdx = tex.source
     # handling webp textures stored inside EXT_texture_webp extension
     if imgIdx is None and tex.extensions:
@@ -112,19 +109,108 @@ def extractMaterialColor(
             imgIdx = extWebp.get("source")
 
     if imgIdx is None:
-        return None, arrFactor
+        return None
 
     imgObj = gltf.images[imgIdx]
-    if imgObj.bufferView is None:
-        return None, arrFactor
+    rawImg = None
+    if imgObj.bufferView is not None:
+        bv     = gltf.bufferViews[imgObj.bufferView]
+        offBv  = bv.byteOffset or 0
+        rawImg = blob[offBv : offBv + bv.byteLength]
+    elif imgObj.uri and imgObj.uri.startswith("data:"):
+        lstUri = imgObj.uri.split(",", 1)
+        if len(lstUri) == 2:
+            rawImg = base64.b64decode(lstUri[1])
 
-    bv     = gltf.bufferViews[imgObj.bufferView]
-    offBv  = bv.byteOffset or 0
-    rawImg = blob[offBv : offBv + bv.byteLength]
+    if rawImg is None:
+        return None
+
     pilImg = Image.open(io.BytesIO(rawImg)).convert("RGB")
     arrRgb = np.asarray(pilImg, dtype=np.float32) / 255.0
-    arrLin = srgbToLinear(arrRgb)
-    return arrLin, arrFactor
+    return srgbToLinear(arrRgb)
+
+
+# extracting linear rgb texture, factor, uv channel, and KHR_texture_transform from material
+def extractMaterialColor(
+    gltf:   pygltflib.GLTF2,
+    blob:   bytes,
+    matIdx: int | None
+) -> tuple[np.ndarray | None, np.ndarray, int, dict | None]:
+    arrWhite = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    if matIdx is None or not gltf.materials:
+        return None, arrWhite, 0, None
+
+    mat = gltf.materials[matIdx]
+    pbr = mat.pbrMetallicRoughness
+
+    arrBase = arrWhite.copy()
+    texBase = None
+    if pbr is not None:
+        if pbr.baseColorFactor and len(pbr.baseColorFactor) >= 3:
+            arrBase = np.array(pbr.baseColorFactor[:3], dtype=np.float32)
+        texBase = pbr.baseColorTexture
+
+    arrEmis = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    if mat.emissiveFactor and len(mat.emissiveFactor) >= 3:
+        arrEmis = np.array(mat.emissiveFactor[:3], dtype=np.float32)
+    texEmis = mat.emissiveTexture
+
+    print(
+        f"\tmat[{matIdx}] name={mat.name!r} "
+        f"baseTex={texBase.index if texBase else None} baseFac={arrBase.tolist()} "
+        f"emisTex={texEmis.index if texEmis else None} emisFac={arrEmis.tolist()} "
+        f"ext={list(mat.extensions.keys()) if mat.extensions else []}"
+    )
+
+    texPick   = None
+    arrFactor = arrWhite.copy()
+    srcKind   = "fallback"
+
+    # preferring active baseColorTexture; falling back to emissiveTexture used by shaded exports
+    if texBase is not None and bool(np.any(arrBase > 1e-4)):
+        texPick   = texBase
+        arrFactor = arrBase
+        srcKind   = "baseColorTexture"
+    elif texEmis is not None:
+        texPick   = texEmis
+        arrFactor = arrEmis if bool(np.any(arrEmis > 1e-4)) else arrWhite.copy()
+        srcKind   = "emissiveTexture"
+    elif mat.extensions and "KHR_materials_pbrSpecularGlossiness" in mat.extensions:
+        extSg   = mat.extensions["KHR_materials_pbrSpecularGlossiness"]
+        diffFac = extSg.get("diffuseFactor")
+        if diffFac and len(diffFac) >= 3:
+            arrFactor = np.array(diffFac[:3], dtype=np.float32)
+        diffTex = extSg.get("diffuseTexture")
+        if diffTex is not None:
+            texIdx   = diffTex["index"]
+            uvSet    = diffTex.get("texCoord", 0)
+            extXform = (diffTex.get("extensions") or {}).get("KHR_texture_transform")
+            if extXform and "texCoord" in extXform:
+                uvSet = extXform["texCoord"]
+            arrLin = decodeGltfImage(gltf, blob, texIdx)
+            print(f"\tselected source=diffuseTexture texIdx={texIdx} uvSet={uvSet}")
+            return arrLin, arrFactor, uvSet, extXform
+    elif bool(np.any(arrBase > 1e-4)):
+        print("\tselected source=baseColorFactor")
+        return None, arrBase, 0, None
+    elif bool(np.any(arrEmis > 1e-4)):
+        print("\tselected source=emissiveFactor")
+        return None, arrEmis, 0, None
+
+    if texPick is None:
+        print("\tselected source=default_white")
+        return None, arrWhite, 0, None
+
+    uvSet    = texPick.texCoord if texPick.texCoord is not None else 0
+    extXform = None
+    if texPick.extensions:
+        extXform = texPick.extensions.get("KHR_texture_transform")
+        if extXform and "texCoord" in extXform:
+            uvSet = extXform["texCoord"]
+
+    arrLin = decodeGltfImage(gltf, blob, texPick.index)
+    print(f"\tselected source={srcKind} texIdx={texPick.index} uvSet={uvSet} hasXform={extXform is not None}")
+    return arrLin, arrFactor, uvSet, extXform
 
 
 # sampling linear texture with gltf upper-left uv origin
@@ -306,11 +392,32 @@ def compactBinary(gltf: pygltflib.GLTF2, bufWork: bytearray) -> bytes:
     return bytes(bufNew)
 
 
-# baking baseColorTexture into COLOR_0 while keeping rig, skinning, and animations
+# applying KHR_texture_transform offset, scale, and rotation in gltf uv space
+def applyUvTransform(arrUv: np.ndarray, extXform: dict | None) -> np.ndarray:
+    if not extXform:
+        return arrUv
+
+    offset   = extXform.get("offset", [0.0, 0.0])
+    scale    = extXform.get("scale", [1.0, 1.0])
+    rotation = float(extXform.get("rotation", 0.0))
+
+    u1 = arrUv[:, 0] * float(scale[0])
+    v1 = arrUv[:, 1] * float(scale[1])
+    c  = float(np.cos(rotation))
+    s  = float(np.sin(rotation))
+
+    arrOut = np.empty_like(arrUv, dtype=np.float32)
+    arrOut[:, 0] = c * u1 + s * v1 + float(offset[0])
+    arrOut[:, 1] = -s * u1 + c * v1 + float(offset[1])
+    return arrOut
+
+
+# baking baseColorTexture or emissiveTexture into COLOR_0 while keeping rig, skinning, and animations
 def convertGlbToVertexColors(
     pthIn:       Path,
     pthOut:      Path,
     isFlatColor: bool = True,
+    useUnlit:    bool = False,
 ):
     try:
         gltf    = pygltflib.GLTF2().load(str(pthIn))
@@ -340,22 +447,28 @@ def convertGlbToVertexColors(
                 cntTriTotal += cntTri
                 arrIdx = arrIdx[: cntTri * 3]
 
-                # unindexing triangles so each polygon owns sharp normals and isolated colors
-                arrPosNew = arrPos[arrIdx].astype(np.float32)
-                arrTriPos = arrPosNew.reshape(cntTri, 3, 3)
-                vecA      = arrTriPos[:, 1, :] - arrTriPos[:, 0, :]
-                vecB      = arrTriPos[:, 2, :] - arrTriPos[:, 0, :]
-                arrFNorm  = np.cross(vecA, vecB)
-                arrLen    = np.linalg.norm(arrFNorm, axis=1, keepdims=True)
-                arrLen    = np.where(arrLen < 1e-8, 1.0, arrLen)
-                arrFNorm  = (arrFNorm / arrLen).astype(np.float32)
+                # unindexing triangles and computing flat face normals in float64 against underflow
+                arrPosNew  = arrPos[arrIdx].astype(np.float32)
+                arrTriPos  = arrPosNew.astype(np.float64).reshape(cntTri, 3, 3)
+                vecA       = arrTriPos[:, 1, :] - arrTriPos[:, 0, :]
+                vecB       = arrTriPos[:, 2, :] - arrTriPos[:, 0, :]
+                arrFNorm   = np.cross(vecA, vecB)
+                arrLen     = np.linalg.norm(arrFNorm, axis=1, keepdims=True)
+                arrDeg     = arrLen < 1e-18
+                arrLenSafe = np.where(arrDeg, 1.0, arrLen)
+                arrFNorm   = arrFNorm / arrLenSafe
+                arrFNorm   = np.where(arrDeg, np.array([0.0, 1.0, 0.0]), arrFNorm).astype(np.float32)
                 arrNormNew = np.repeat(arrFNorm, 3, axis=0)
 
-                arrLinImg, arrFactor = extractMaterialColor(gltf, rawBlob, prim.material)
-                uvIdx = prim.attributes.TEXCOORD_0
+                arrLinImg, arrFactor, uvSet, extXform = extractMaterialColor(gltf, rawBlob, prim.material)
+                strUvAttr = f"TEXCOORD_{uvSet}"
+                uvIdx     = getattr(prim.attributes, strUvAttr, None)
+                if uvIdx is None:
+                    uvIdx = prim.attributes.TEXCOORD_0
 
                 if arrLinImg is not None and uvIdx is not None:
-                    arrUv    = readAccessor(gltf, rawBlob, uvIdx).astype(np.float32)
+                    arrUv    = readAccessor(gltf, rawBlob, uvIdx, applyNormalized=True).astype(np.float32)
+                    arrUv    = applyUvTransform(arrUv, extXform)
                     arrUvNew = arrUv[arrIdx]
                     if isFlatColor:
                         # averaging centroid and 3 inner points per triangle to avoid uv seam noise
@@ -374,6 +487,13 @@ def convertGlbToVertexColors(
                         arrColNew = np.clip(arrColNew, 0.0, 1.0).astype(np.float32)
                 else:
                     arrColNew = np.tile(arrFactor, (arrPosNew.shape[0], 1)).astype(np.float32)
+
+                print(
+                    f"\tprim[{idx1}.{idx2}] tris={cntTri} "
+                    f"colMin={arrColNew.min(axis=0).round(3).tolist()} "
+                    f"colMean={arrColNew.mean(axis=0).round(3).tolist()} "
+                    f"colMax={arrColNew.max(axis=0).round(3).tolist()}"
+                )
 
                 dctNewAttr = {
                     "POSITION": appendAccessor(
@@ -409,6 +529,7 @@ def convertGlbToVertexColors(
                 prim.material   = 0
 
         # replacing textured materials with single matte untextured material
+        dctMatExt = {"KHR_materials_unlit": {}} if useUnlit else {}
         matMatte = pygltflib.Material(
             name="vcol_matte",
             pbrMetallicRoughness=pygltflib.PbrMetallicRoughness(
@@ -416,25 +537,26 @@ def convertGlbToVertexColors(
                 metallicFactor=0.0,
                 roughnessFactor=0.85,
             ),
+            extensions=dctMatExt,
         )
         gltf.materials = [matMatte]
         gltf.textures  = []
         gltf.images    = []
         gltf.samplers  = []
 
-        if gltf.extensionsUsed:
-            lstKeepUsed = []
-            for idx1, extName in enumerate(gltf.extensionsUsed):
-                if extName not in LST_STRIP_EXT:
-                    lstKeepUsed.append(extName)
-            gltf.extensionsUsed = lstKeepUsed
+        lstKeepUsed = []
+        for idx1, extName in enumerate(gltf.extensionsUsed or []):
+            if extName not in LST_STRIP_EXT and extName != "KHR_materials_unlit":
+                lstKeepUsed.append(extName)
+        if useUnlit:
+            lstKeepUsed.append("KHR_materials_unlit")
+        gltf.extensionsUsed = lstKeepUsed
 
-        if gltf.extensionsRequired:
-            lstKeepReq = []
-            for idx1, extName in enumerate(gltf.extensionsRequired):
-                if extName not in LST_STRIP_EXT:
-                    lstKeepReq.append(extName)
-            gltf.extensionsRequired = lstKeepReq
+        lstKeepReq = []
+        for idx1, extName in enumerate(gltf.extensionsRequired or []):
+            if extName not in LST_STRIP_EXT and extName != "KHR_materials_unlit":
+                lstKeepReq.append(extName)
+        gltf.extensionsRequired = lstKeepReq
 
         binCompact = compactBinary(gltf, bufWork)
         gltf.set_binary_blob(binCompact)
@@ -454,8 +576,20 @@ def convertGlbToVertexColors(
 if __name__ == "__main__":
     # pthIn  = Path("out/ducky-chunky/rigged/rigged.glb")
     pthIn  = Path("out/ducky-chunky/rigged/base_basic_shaded.glb")
-    pthOut = Path("out/ducky-chunky/rigged/ducky_vcol_flat.glb")
 
-    # isFlatColor=True:  solid color per polygon  
+    # isFlatColor=True:  solid color per polygon
     # isFlatColor=False: simple gradient across polygons
-    convertGlbToVertexColors(pthIn, pthOut, isFlatColor=False)
+    # useUnlit=False:    lit matte pbr (needs scene light in threejs.org/editor)
+    # useUnlit=True:     self-lit via KHR_materials_unlit (visible without lights)
+    convertGlbToVertexColors(
+        pthIn,
+        Path("out/ducky-chunky/rigged/ducky_vcol_solid.glb"),
+        isFlatColor=True,
+        useUnlit=False,
+    )
+    convertGlbToVertexColors(
+        pthIn,
+        Path("out/ducky-chunky/rigged/ducky_vcol_grad.glb"),
+        isFlatColor=False,
+        useUnlit=False,
+    )
