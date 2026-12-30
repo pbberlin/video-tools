@@ -37,11 +37,7 @@ def meshFromPng(lstPthImg: list[Path], prompt: str):
             lstHandles.append(fh)
             lstFiles.append(("images", (pth.name, fh, "image/png")))
 
-        rsp = requests.post(
-            f"{BASE_URL}/rodin",
-            headers=HEADERS,
-            files=lstFiles,
-            data={
+            dataLow={
                 "prompt":                prompt,
                 "tier":                 "Gen-2.5-Low",  # requiring explicit gen-2.5 tier
                 "mesh_mode":            "Quad",         # clean rectangles instead of vertices chaos
@@ -50,7 +46,24 @@ def meshFromPng(lstPthImg: list[Path], prompt: str):
                 "material":             "Shaded",       # stylized - not photo realistic
                 "texture_delight":      "true",         # removing baked lighting for flat colors
                 "TAPose":               "true"          # forcing riggable pose
-            },
+            }
+            dataHigh={
+                "prompt":                prompt,
+                "tier":                 "Gen-2.5-High", # sharpening silhouette and facial sculpt
+                "mesh_mode":            "Raw",          # preserving hard creases instead of quad smoothing
+                "quality_override":     "50000",        # supplying dense sculpt for blender shrinkwrap
+                "geometry_file_format": "glb",
+                "material":             "Shaded",       # stylized - not photo realistic
+                "texture_delight":      "true",         # removing baked lighting for flat colors
+                "TAPose":               "true"          # forcing riggable pose
+            }
+
+
+        rsp = requests.post(
+            f"{BASE_URL}/rodin",
+            headers=HEADERS,
+            files=lstFiles,
+            data=dataHigh,
             timeout=120
         )
         job = rsp.json()
@@ -295,8 +308,8 @@ def runPipeline(
 
 
 if __name__ == "__main__":
-    pthImg = Path("ducky-chunky.png")
-    dirOut = Path("out/ducky-chunky")
+    pthImg = Path("2d-stylized-faceted-low-poly--a-pose.png")
+    dirOut = Path("out")
     prompt = (
         "stylized low-poly flat-shaded young woman character in symmetric A-pose, "
         "clean hard-edged polygonal facets, untextured matte solid color blocks, "
