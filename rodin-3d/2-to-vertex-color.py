@@ -382,6 +382,12 @@ def compactBinary(gltf: pygltflib.GLTF2, bufWork: bytearray) -> bytes:
             if smp.output is not None:
                 smp.output = dctAccMap[smp.output]
 
+    # preserving embedded image bufferviews when baseColorTexture is kept
+    for idx1, img in enumerate(gltf.images or []):
+        if img.bufferView is not None:
+            img.bufferView = copyBv(img.bufferView)
+
+
     padEnd = (4 - (len(bufNew) % 4)) % 4
     if padEnd:
         bufNew.extend(b"\x00" * padEnd)
@@ -573,9 +579,190 @@ def convertGlbToVertexColors(
         raise
 
 
+# applying flat face normals and matte pbr while preserving baseColorTexture, uvs, rig, and animations
+def flattenGlbKeepBaseColor(
+    pthIn:     Path,
+    pthOut:    Path,
+    roughness: float = 0.95,
+    useUnlit:  bool  = False,
+):
+    try:
+        gltf    = pygltflib.GLTF2().load(str(pthIn))
+        rawBlob = gltf.binary_blob()
+        if rawBlob is None:
+            raise RuntimeError(f"missing binary blob in {pthIn}")
+
+        bufWork     = bytearray(rawBlob)
+        cntTriTotal = 0
+
+        for idx1, mesh in enumerate(gltf.meshes or []):
+            for idx2, prim in enumerate(mesh.primitives or []):
+                if prim.mode not in (None, pygltflib.TRIANGLES):
+                    raise RuntimeError(f"unsupported primitive mode: {prim.mode}")
+
+                posIdx = prim.attributes.POSITION
+                if posIdx is None:
+                    continue
+
+                arrPos = readAccessor(gltf, rawBlob, posIdx).astype(np.float32)
+                if prim.indices is not None:
+                    arrIdx = readAccessor(gltf, rawBlob, prim.indices).astype(np.int64)
+                else:
+                    arrIdx = np.arange(arrPos.shape[0], dtype=np.int64)
+
+                cntTri = arrIdx.shape[0] // 3
+                cntTriTotal += cntTri
+                arrIdx = arrIdx[: cntTri * 3]
+
+                # unindexing triangles and computing flat face normals in float64 against underflow
+                arrPosNew  = arrPos[arrIdx].astype(np.float32)
+                arrTriPos  = arrPosNew.astype(np.float64).reshape(cntTri, 3, 3)
+                vecA       = arrTriPos[:, 1, :] - arrTriPos[:, 0, :]
+                vecB       = arrTriPos[:, 2, :] - arrTriPos[:, 0, :]
+                arrFNorm   = np.cross(vecA, vecB)
+                arrLen     = np.linalg.norm(arrFNorm, axis=1, keepdims=True)
+                arrDeg     = arrLen < 1e-18
+                arrLenSafe = np.where(arrDeg, 1.0, arrLen)
+                arrFNorm   = arrFNorm / arrLenSafe
+                arrFNorm   = np.where(arrDeg, np.array([0.0, 1.0, 0.0]), arrFNorm).astype(np.float32)
+                arrNormNew = np.repeat(arrFNorm, 3, axis=0)
+
+                dctNewAttr = {
+                    "POSITION": appendAccessor(
+                        gltf, bufWork, arrPosNew, pygltflib.FLOAT, "VEC3", withMinMax=True
+                    ),
+                    "NORMAL": appendAccessor(
+                        gltf, bufWork, arrNormNew, pygltflib.FLOAT, "VEC3"
+                    ),
+                }
+
+                # re-indexing uvs and skinning attributes to match unindexed vertices
+                lstKeepKeys = [
+                    "TEXCOORD_0", "TEXCOORD_1",
+                    "JOINTS_0", "WEIGHTS_0", "JOINTS_1", "WEIGHTS_1",
+                ]
+                for idx3, strKey in enumerate(lstKeepKeys):
+                    oldAttrIdx = getattr(prim.attributes, strKey, None)
+                    if oldAttrIdx is not None:
+                        oldAcc  = gltf.accessors[oldAttrIdx]
+                        arrAttr = readAccessor(gltf, rawBlob, oldAttrIdx)[arrIdx]
+                        dctNewAttr[strKey] = appendAccessor(
+                            gltf,
+                            bufWork,
+                            arrAttr,
+                            oldAcc.componentType,
+                            oldAcc.type,
+                            normalized=bool(oldAcc.normalized),
+                        )
+
+                prim.attributes = pygltflib.Attributes(**dctNewAttr)
+                prim.indices    = None
+                prim.targets    = []
+
+        # stripping normal, occlusion, and metallic-roughness maps while keeping baseColorTexture
+        setKeepTex = set()
+        for idx1, mat in enumerate(gltf.materials or []):
+            pbr = mat.pbrMetallicRoughness
+            if pbr is None:
+                pbr = pygltflib.PbrMetallicRoughness()
+                mat.pbrMetallicRoughness = pbr
+
+            # promoting emissiveTexture from shaded exports when baseColorTexture is absent
+            if pbr.baseColorTexture is None and mat.emissiveTexture is not None:
+                pbr.baseColorTexture = pygltflib.TextureInfo(
+                    index=mat.emissiveTexture.index,
+                    texCoord=mat.emissiveTexture.texCoord,
+                    extensions=mat.emissiveTexture.extensions,
+                )
+                pbr.baseColorFactor = [1.0, 1.0, 1.0, 1.0]
+
+            pbr.metallicRoughnessTexture = None
+            pbr.metallicFactor           = 0.0
+            pbr.roughnessFactor          = float(roughness)
+
+            mat.normalTexture    = None
+            mat.occlusionTexture = None
+            mat.emissiveTexture  = None
+            mat.emissiveFactor   = [0.0, 0.0, 0.0]
+            mat.extensions       = {"KHR_materials_unlit": {}} if useUnlit else {}
+
+            if pbr.baseColorTexture is not None:
+                setKeepTex.add(pbr.baseColorTexture.index)
+
+        # compacting textures, images, and samplers down to referenced baseColorTexture entries
+        lstNewTex = []
+        lstNewImg = []
+        lstNewSmp = []
+        dctTexMap = {}
+        dctImgMap = {}
+        dctSmpMap = {}
+
+        for idx1, oldTexIdx in enumerate(sorted(setKeepTex)):
+            tex = gltf.textures[oldTexIdx]
+
+            if tex.source is not None:
+                if tex.source not in dctImgMap:
+                    dctImgMap[tex.source] = len(lstNewImg)
+                    lstNewImg.append(gltf.images[tex.source])
+                tex.source = dctImgMap[tex.source]
+
+            if tex.extensions and "EXT_texture_webp" in tex.extensions:
+                oldWebpSrc = tex.extensions["EXT_texture_webp"].get("source")
+                if oldWebpSrc is not None:
+                    if oldWebpSrc not in dctImgMap:
+                        dctImgMap[oldWebpSrc] = len(lstNewImg)
+                        lstNewImg.append(gltf.images[oldWebpSrc])
+                    tex.extensions["EXT_texture_webp"]["source"] = dctImgMap[oldWebpSrc]
+
+            if tex.sampler is not None:
+                if tex.sampler not in dctSmpMap:
+                    dctSmpMap[tex.sampler] = len(lstNewSmp)
+                    lstNewSmp.append(gltf.samplers[tex.sampler])
+                tex.sampler = dctSmpMap[tex.sampler]
+
+            dctTexMap[oldTexIdx] = len(lstNewTex)
+            lstNewTex.append(tex)
+
+        for idx1, mat in enumerate(gltf.materials or []):
+            pbr = mat.pbrMetallicRoughness
+            if pbr is not None and pbr.baseColorTexture is not None:
+                pbr.baseColorTexture.index = dctTexMap[pbr.baseColorTexture.index]
+
+        gltf.textures = lstNewTex
+        gltf.images   = lstNewImg
+        gltf.samplers = lstNewSmp
+
+        lstKeepUsed = []
+        for idx1, extName in enumerate(gltf.extensionsUsed or []):
+            if extName != "KHR_materials_unlit":
+                lstKeepUsed.append(extName)
+        if useUnlit:
+            lstKeepUsed.append("KHR_materials_unlit")
+        gltf.extensionsUsed = lstKeepUsed
+
+        lstKeepReq = []
+        for idx1, extName in enumerate(gltf.extensionsRequired or []):
+            if extName != "KHR_materials_unlit":
+                lstKeepReq.append(extName)
+        gltf.extensionsRequired = lstKeepReq
+
+        binCompact = compactBinary(gltf, bufWork)
+        gltf.set_binary_blob(binCompact)
+
+        pthOut.parent.mkdir(parents=True, exist_ok=True)
+        gltf.save(str(pthOut))
+
+        szInKb  = pthIn.stat().st_size / 1024.0
+        szOutKb = pthOut.stat().st_size / 1024.0
+        print(f"flattened {pthIn} -> {pthOut} ({cntTriTotal} tris, {szInKb:.1f} KB -> {szOutKb:.1f} KB)")
+    except Exception as exc:
+        stackTrace(exc)
+        print("flattenGlbKeepBaseColor failed")
+        raise
+
+
 if __name__ == "__main__":
-    # pthIn  = Path("out/ducky-chunky/rigged/rigged.glb")
-    pthIn  = Path("out/ducky-chunky/rigged/base_basic_shaded.glb")
+    pthIn  = Path("out/xx/rigged/base_basic_shaded.glb")
 
     # isFlatColor=True:  solid color per polygon
     # isFlatColor=False: simple gradient across polygons
@@ -583,13 +770,19 @@ if __name__ == "__main__":
     # useUnlit=True:     self-lit via KHR_materials_unlit (visible without lights)
     convertGlbToVertexColors(
         pthIn,
-        Path("out/ducky-chunky/rigged/ducky_vcol_solid.glb"),
+        Path("out/xx/rigged/ducky_vcol_solid.glb"),
         isFlatColor=True,
         useUnlit=False,
     )
     convertGlbToVertexColors(
         pthIn,
-        Path("out/ducky-chunky/rigged/ducky_vcol_grad.glb"),
+        Path("out/xx/rigged/ducky_vcol_grad.glb"),
         isFlatColor=False,
+        useUnlit=False,
+    )
+    flattenGlbKeepBaseColor(
+        pthIn,
+        Path("out/xx/rigged/ducky_flat_basecolor.glb"),
+        roughness=0.95,
         useUnlit=False,
     )

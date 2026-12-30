@@ -8,12 +8,13 @@ import time
 from   pathlib  import Path
 import requests
 from   dotenv   import load_dotenv, dotenv_values 
+import subprocess
 
 
 def stackTrace(e):
     print(e)
 
-load_dotenv() 
+load_dotenv(override=True) 
 # print(f"key is {os.getenv('RODIN_KEY')}")
 RODIN_KEY = os.getenv("RODIN_KEY")
 if not RODIN_KEY:
@@ -26,48 +27,96 @@ BASE_URL = "https://api.hyper3d.com/api/v2"
 # sys.exit(-1)
 
 
-# Nano Banana PNG into Low-Poly Quad GLB (Rodin Gen-2.5)
-def meshFromPng(lstPthImg: list[Path], prompt: str):
+
+
+def meshFromPng1(lstPthImg: list[Path], prompt: str):
     lstFiles = []
     lstHandles = []
     try:
-        # opening separate multi-view files instead of split collage
-        for idx1, pth in enumerate(lstPthImg):
+        for pth in lstPthImg:
             fh = pth.open("rb")
             lstHandles.append(fh)
             lstFiles.append(("images", (pth.name, fh, "image/png")))
+
+        dataBestLow = {
+            "prompt":               prompt,
+            "tier":                 "Gen-2.5-Medium", # faithful sculpt; allows <20K tris (High floors at 20K)
+            "condition_mode":       "concat",         # explicit multi-view of same character
+            "mesh_mode":            "Raw",            # irregular faceted triangles, NOT smooth rectangular Quads
+            "quality_override":     "1800",           # try 1200..2500 for bold stylized facets (min 500)
+            "geometry_file_format": "glb",
+            "material":             "Shaded",         # keeps stylized look instead of glossy PBR
+            "texture_delight":      "false",          # DO NOT strip painted eyes/lips/plane shading
+            "TAPose":               "true",
+        }
 
         rsp = requests.post(
             f"{BASE_URL}/rodin",
             headers=HEADERS,
             files=lstFiles,
-            data={
-                "prompt":                prompt,
-                "tier":                 "Gen-2.5-Low",  # requiring explicit gen-2.5 tier
-                "mesh_mode":            "Quad",         # clean rectangles instead of vertices chaos
-                "quality_override":     "4000",         # capping polygon count for low-poly look
-                "geometry_file_format": "glb",
-                "material":             "Shaded",       # stylized - not photo realistic
-                "texture_delight":      "true",         # removing baked lighting for flat colors
-                "TAPose":               "true"          # forcing riggable pose
-            },
-            timeout=120
+            data=dataBestLow,
+            timeout=120,
         )
         job = rsp.json()
-        # checking api error field since endpoint returns http 201 on failures
         if job.get("error"):
             raise RuntimeError(f"rodin submit error: {job}")
 
-        tskUuid = job["uuid"]
-        subKey  = job["jobs"]["subscription_key"]
-        return tskUuid, subKey  # per polling - wait until asset_id is ready
+        return job["uuid"], job["jobs"]["subscription_key"]
+    finally:
+        for fh in lstHandles:
+            fh.close()
+
+
+# submitting 1-step smart low-poly job directly to polygen endpoint
+def meshFromPngPolygen(
+    lstPthImg: list[Path],
+    prompt:    str,
+    faceCount: int = 1800,
+    meshMode:  str = "Quad",
+):
+    lstFiles   = []
+    lstHandles = []
+    try:
+        for idx1, pth in enumerate(lstPthImg):
+            fh = pth.open("rb")
+            lstHandles.append(fh)
+            lstFiles.append(("images", (pth.name, fh, "image/png")))
+
+        dctData = {
+            "prompt":               prompt,
+            "face_count":           str(faceCount), # 200..10000 smart low-poly budget
+            "mesh_mode":            meshMode,       # Quad for clean joint loops; Raw for tris
+            "geometry_file_format": "glb",
+            "material":             "Shaded",       # polygen defaults to None (untextured) if omitted
+            "texture_mode":         "medium",
+            "resolution":           "Basic",
+        }
+
+        print(f" requesting from {BASE_URL}/polygen")
+        # return "xxxx", "yyyy"
+     
+        rsp = requests.post(
+            f"{BASE_URL}/polygen",
+            headers=HEADERS,
+            files=lstFiles,
+            data=dctData,
+            timeout=120,
+        )
+        job = rsp.json()
+        if job.get("error"):
+            raise RuntimeError(f"polygen submit error: {job}")
+
+        print(f"\tpolygen submitted, consumed={job.get('consumed')}")
+        return job["uuid"], job["jobs"]["subscription_key"]
     except Exception as exc:
         stackTrace(exc)
-        print("meshFromPng failed")
+        print("meshFromPngPolygen failed")
         raise
     finally:
         for idx1, fh in enumerate(lstHandles):
             fh.close()
+
+
 
 
 # polling async task until all sub-jobs complete
@@ -250,7 +299,16 @@ def runPipeline(
             print(f"reusing existing mesh asset_id={tskMesh}")
         else:
             print("step 1: submitting image-to-3d job")
-            tskMesh, subMesh = meshFromPng(lstPthImg, prompt)
+            tskMesh, subMesh = meshFromPng1(lstPthImg, prompt)
+
+            # tskMesh, subMesh = meshFromPngPolygen(
+            #     lstPthImg,
+            #     prompt,
+            #     faceCount=1800,
+            #     meshMode="Quad",
+            # )
+
+
             print(f"\tmesh uuid={tskMesh}")
 
             pollTask(subMesh)
@@ -295,8 +353,8 @@ def runPipeline(
 
 
 if __name__ == "__main__":
-    pthImg = Path("ducky-chunky.png")
-    dirOut = Path("out/ducky-chunky")
+    pthImg = Path("2d-stylized-faceted-low-poly--a-pose.png")
+    dirOut = Path("out")
     prompt = (
         "stylized low-poly flat-shaded young woman character in symmetric A-pose, "
         "clean hard-edged polygonal facets, untextured matte solid color blocks, "
@@ -305,7 +363,7 @@ if __name__ == "__main__":
     )
 
     # pass 1: generate and inspect raw mesh first (doRig=False)
-    if False:
+    if True:
         runPipeline(
             lstPthImg=[pthImg],
             prompt=prompt,
@@ -319,23 +377,21 @@ if __name__ == "__main__":
     if False:
         listAnimations(category="human")
         """
-human_000089   | walking                | travel   |  1.0s | Walking
-human_000030   | joyful jump            | in_place |  1.9s | Joyful jump, jumping happily
+            human_000089   | walking                | travel   |  1.0s | Walking
+            human_000030   | joyful jump            | in_place |  1.9s | Joyful jump, jumping happily
 
-human_000092   | idle                   | in_place | 16.6s | Standing idle
-human_000047   | running jump           | travel   |  0.9s | Running jump
-human_000052   | salute                 | in_place |  2.8s | Saluting
-human_000079   | salsa dancing          | in_place |  4.5s | Salsa dancing
-human_000118   | sprint loop            | in_place |  0.6s | Sprints forward.
+            human_000092   | idle                   | in_place | 16.6s | Standing idle
+            human_000047   | running jump           | travel   |  0.9s | Running jump
+            human_000052   | salute                 | in_place |  2.8s | Saluting
+            human_000079   | salsa dancing          | in_place |  4.5s | Salsa dancing
+            human_000118   | sprint loop            | in_place |  0.6s | Sprints forward.
 
-human_000142   | sit                    | in_place |  1.6s | Remains seated.
-human_000148   | sleep                  | in_place |  1.7s | Lies on one side.
-
-
+            human_000142   | sit                    | in_place |  1.6s | Remains seated.
+            human_000148   | sleep                  | in_place |  1.7s | Lies on one side.
         """
 
     # pass 2b: paste chosen human_XXXXXX ids into lstAnimPresets and flip to True
-    if True:
+    if False:
         runPipeline(
             lstPthImg=[pthImg],
             prompt=prompt,
