@@ -1,5 +1,6 @@
-# https://hyper3d.ai/workspace/rodin
-# uv pip install --system --break-system-packages -U python-dotenv
+# https://developers.tripo3d.ai/en/billing
+# https://platform.tripo3d.ai/api-keys
+# uv pip install --system --break-system-packages -U python-dotenv requests
 
 import json
 import os
@@ -7,343 +8,325 @@ import sys
 import time
 from   pathlib  import Path
 import requests
-from   dotenv   import load_dotenv, dotenv_values 
-import subprocess
+from   dotenv   import load_dotenv
 
 
 def stackTrace(e):
     print(e)
 
-load_dotenv(override=True) 
-# print(f"key is {os.getenv('RODIN_KEY')}")
-RODIN_KEY = os.getenv("RODIN_KEY")
-if not RODIN_KEY:
-    print("missing RODIN_KEY in environment")
+
+load_dotenv(override=True)
+TRIPO_KEY = os.getenv("TRIPO_KEY")
+if not TRIPO_KEY:
+    print("missing TRIPO_KEY in environment")
     sys.exit(-1)
 
-HEADERS = {"Authorization": f"Bearer {RODIN_KEY}"}
-BASE_URL = "https://api.hyper3d.com/api/v2"
-
-# sys.exit(-1)
+HEADERS  = {"Authorization": f"Bearer {TRIPO_KEY}"}
+BASE_URL = "https://openapi.tripo3d.ai/v3"
 
 
-
-
-def meshFromPng1(lstPthImg: list[Path], prompt: str):
-    lstFiles = []
-    lstHandles = []
+# uploading local image to obtain short-lived file_token
+def uploadImage(pth: Path) -> str:
     try:
-        for pth in lstPthImg:
-            fh = pth.open("rb")
-            lstHandles.append(fh)
-            lstFiles.append(("images", (pth.name, fh, "image/png")))
+        strMime = "image/png"
+        if pth.suffix.lower() in (".jpg", ".jpeg"):
+            strMime = "image/jpeg"
 
-        dataBestLow = {
-            "prompt":               prompt,
-            "tier":                 "Gen-2.5-Medium", # faithful sculpt; allows <20K tris (High floors at 20K)
-            "condition_mode":       "concat",         # explicit multi-view of same character
-            "mesh_mode":            "Raw",            # irregular faceted triangles, NOT smooth rectangular Quads
-            "quality_override":     "1800",           # try 1200..2500 for bold stylized facets (min 500)
-            "geometry_file_format": "glb",
-            "material":             "Shaded",         # keeps stylized look instead of glossy PBR
-            "texture_delight":      "false",          # DO NOT strip painted eyes/lips/plane shading
-            "TAPose":               "true",
-        }
+        with pth.open("rb") as fh:
+            rsp = requests.post(
+                f"{BASE_URL}/files",
+                headers=HEADERS,
+                files={"file": (pth.name, fh, strMime)},
+                timeout=120,
+            )
 
-        rsp = requests.post(
-            f"{BASE_URL}/rodin",
-            headers=HEADERS,
-            files=lstFiles,
-            data=dataBestLow,
-            timeout=120,
-        )
-        job = rsp.json()
-        if job.get("error"):
-            raise RuntimeError(f"rodin submit error: {job}")
+        res = rsp.json()
+        if res.get("code") != 0:
+            raise RuntimeError(f"tripo upload error: {res}")
 
-        return job["uuid"], job["jobs"]["subscription_key"]
-    finally:
-        for fh in lstHandles:
-            fh.close()
-
-
-# submitting 1-step smart low-poly job directly to polygen endpoint
-def meshFromPngPolygen(
-    lstPthImg: list[Path],
-    prompt:    str,
-    faceCount: int = 1800,
-    meshMode:  str = "Quad",
-):
-    lstFiles   = []
-    lstHandles = []
-    try:
-        for idx1, pth in enumerate(lstPthImg):
-            fh = pth.open("rb")
-            lstHandles.append(fh)
-            lstFiles.append(("images", (pth.name, fh, "image/png")))
-
-        dctData = {
-            "prompt":               prompt,
-            "face_count":           str(faceCount), # 200..10000 smart low-poly budget
-            "mesh_mode":            meshMode,       # Quad for clean joint loops; Raw for tris
-            "geometry_file_format": "glb",
-            "material":             "Shaded",       # polygen defaults to None (untextured) if omitted
-            "texture_mode":         "medium",
-            "resolution":           "Basic",
-        }
-
-        print(f" requesting from {BASE_URL}/polygen")
-        # return "xxxx", "yyyy"
-     
-        rsp = requests.post(
-            f"{BASE_URL}/polygen",
-            headers=HEADERS,
-            files=lstFiles,
-            data=dctData,
-            timeout=120,
-        )
-        job = rsp.json()
-        if job.get("error"):
-            raise RuntimeError(f"polygen submit error: {job}")
-
-        print(f"\tpolygen submitted, consumed={job.get('consumed')}")
-        return job["uuid"], job["jobs"]["subscription_key"]
+        tok = res["data"]["file_token"]
+        print(f"\tuploaded {pth.name} -> {tok}")
+        return tok
     except Exception as exc:
         stackTrace(exc)
-        print("meshFromPngPolygen failed")
+        print("uploadImage failed")
         raise
-    finally:
-        for idx1, fh in enumerate(lstHandles):
-            fh.close()
 
 
+# submitting low-poly image-to-3d job using tripo p-series
+def meshFromPngTripo(
+    pthImg:    Path,
+    model:     str  = "P2-20260801",
+    faceLimit: int  = 2000,
+    isQuad:    bool = False,
+) -> str:
+    try:
+        tok = uploadImage(pthImg)
+
+        dctBody = {
+            "input":           tok,
+            "model":           model,       # P2-20260801 (low-poly/quad) or P1-20260311 (low-poly)
+            "face_limit":      faceLimit,   # P2: 48..50000 tris (48..25000 if quad=True)
+            "texture":         True,
+            "pbr":             False,       # omitting glossy normal/metallic maps for stylized look
+            "texture_quality": "standard",
+        }
+        # enabling quad forces fbx output; keep False for direct glb
+        if model == "P2-20260801" and isQuad:
+            dctBody["quad"] = True
+
+        print(f" requesting from {BASE_URL}/generation/image-to-model")
+        rsp = requests.post(
+            f"{BASE_URL}/generation/image-to-model",
+            headers={**HEADERS, "Content-Type": "application/json"},
+            json=dctBody,
+            timeout=120,
+        )
+        res = rsp.json()
+        if res.get("code") != 0:
+            raise RuntimeError(f"tripo image-to-model error: {res}")
+
+        tskId = res["data"]["task_id"]
+        return tskId
+    except Exception as exc:
+        stackTrace(exc)
+        print("meshFromPngTripo failed")
+        raise
 
 
-# polling async task until all sub-jobs complete
-def pollTask(subKey: str, secWait: int = 5, cntMax: int = 120):
+# polling async task until completion
+def pollTask(tskId: str, secWait: int = 3, cntMax: int = 200) -> dict:
     try:
         for idx1 in range(cntMax):
-            rsp = requests.post(
-                f"{BASE_URL}/status",
-                headers={**HEADERS, "Content-Type": "application/json"},
-                json={"subscription_key": subKey},
-                timeout=30
+            rsp = requests.get(
+                f"{BASE_URL}/tasks/{tskId}",
+                headers=HEADERS,
+                timeout=30,
             )
             res = rsp.json()
-            if res.get("error"):
-                raise RuntimeError(f"status error: {res}")
+            if res.get("code") != 0:
+                raise RuntimeError(f"tripo status error: {res}")
 
-            lstJobs = res.get("jobs", [])
-            lstStates = []
-            for idx2, jobItem in enumerate(lstJobs):
-                lstStates.append(jobItem.get("status", "Unknown"))
+            dctData = res.get("data", {})
+            st      = dctData.get("status", "unknown")
+            prog    = dctData.get("progress", 0)
+            print(f"\tpoll {idx1:3}: status={st} progress={prog}%")
 
-            print(f"\tpoll {idx1:3}: {', '.join(lstStates)}")
+            if st == "success":
+                credits = dctData.get("credits_consumed")
+                if credits is not None:
+                    print(f"\ttask done, credits_consumed={credits}")
+                return dctData
 
-            isAllDone = len(lstStates) > 0
-            for idx2, st in enumerate(lstStates):
-                if st in ("Failed", "Canceled"):
-                    raise RuntimeError(f"task failed with states: {lstStates}")
-                if st != "Done":
-                    isAllDone = False
-
-            if isAllDone:
-                return True
+            if st in ("failed", "cancelled", "banned", "expired"):
+                raise RuntimeError(f"tripo task {tskId} ended with status={st}: {dctData}")
 
             time.sleep(secWait)
 
-        raise TimeoutError(f"polling timed out for {subKey}")
+        raise TimeoutError(f"polling timed out for {tskId}")
     except Exception as exc:
         stackTrace(exc)
         print("pollTask failed")
         raise
 
 
-# fetching expiring asset urls and writing locally
-def downloadTask(tskUuid: str, dirOut: Path):
+# downloading expiring signed output urls locally
+def downloadTaskOutput(dctTaskData: dict, dirOut: Path, stem: str) -> list[Path]:
     try:
         dirOut.mkdir(parents=True, exist_ok=True)
-        rsp = requests.post(
-            f"{BASE_URL}/download",
-            headers={**HEADERS, "Content-Type": "application/json"},
-            json={"task_uuid": tskUuid},
-            timeout=30
-        )
-        res = rsp.json()
-        if res.get("error"):
-            raise RuntimeError(f"download error: {res}")
-
+        dctOut   = dctTaskData.get("output", {})
         lstSaved = []
-        lstItems = res.get("list", [])
-        for idx1, item in enumerate(lstItems):
-            pth = dirOut / item["name"]
-            binRsp = requests.get(item["url"], timeout=120)
+
+        urlModel = (
+            dctOut.get("model_url")
+            or dctOut.get("pbr_model")
+            or dctOut.get("model")
+        )
+        if urlModel:
+            strExt = ".glb"
+            strLow = urlModel.split("?")[0].lower()
+            if strLow.endswith(".fbx"):
+                strExt = ".fbx"
+
+            pth = dirOut / f"{stem}{strExt}"
+            binRsp = requests.get(urlModel, timeout=180)
             binRsp.raise_for_status()
             pth.write_bytes(binRsp.content)
             lstSaved.append(pth)
             print(f"\tsaved {pth}")
 
+        urlPrev = dctOut.get("rendered_image_url")
+        if urlPrev:
+            pthPrev = dirOut / f"{stem}_preview.webp"
+            binPrev = requests.get(urlPrev, timeout=60)
+            binPrev.raise_for_status()
+            pthPrev.write_bytes(binPrev.content)
+            lstSaved.append(pthPrev)
+            print(f"\tsaved {pthPrev}")
+
         return lstSaved
     except Exception as exc:
         stackTrace(exc)
-        print("downloadTask failed")
+        print("downloadTaskOutput failed")
         raise
 
 
-# querying animation catalog for permanent animation_id values
-def listAnimations(category: str = "human"):
-    try:
-        dctParams = {}
-        if category:
-            dctParams["category"] = category
-
-        rsp = requests.get(
-            f"{BASE_URL}/rigging_animations",
-            headers=HEADERS,
-            params=dctParams,
-            timeout=30
-        )
-        rsp.raise_for_status()
-        lstAnims = rsp.json()
-
-        for idx1, anim in enumerate(lstAnims):
-            animId   = anim.get("animation_id", "")
-            dispName = anim.get("display_name", "")
-            desc     = anim.get("content_description", "")
-            loopKind = anim.get("loop", {}).get("kind", "")
-            dur      = anim.get("duration_seconds", 0.0)
-            print(f"{animId:14} | {dispName:22} | {loopKind:8} | {dur:4.1f}s | {desc}")
-
-        return lstAnims
-    except Exception as exc:
-        stackTrace(exc)
-        print("listAnimations failed")
-        raise
-
-
-# step 2: insert bones   (Hyper3D Rigging API)
+# step 2: inserting humanoid skeleton via tripo auto-rig
 def rigCharacter(
-    assetId:        str,
-    lstAnimPresets: list[str] | None = None,
-    inPlace:        bool             = True
-):
+    tskMeshId: str,
+    spec:      str = "tripo",
+    outFormat: str = "glb",
+) -> str:
     try:
-        # matching standard humanoid proportions instead of caricature custom rig
-        payload = {
-            "asset_id":             assetId,
-            "bone_template":        "human",
-            "skinning_method":      "core",
-            "geometry_file_format": "glb"
+        dctBody = {
+            "input":      tskMeshId,
+            "model":      "v3.0-20260909", # recommended humanoid rig model
+            "rig_type":   "biped",
+            "spec":       spec,            # tripo | mixamo | unity | unreal | vrm
+            "out_format": outFormat,
         }
-        # "bone_template":        "custom",
-        # "skeleton_description": (
-        #     "stylized caricature character with an oversized head, "
-        #     "neck joint, jaw joint, stubby short arms, tiny torso, and short legs"
-        # ),
-
-        # forcing multipart/form-data encoding without binary file attachment
-        lstParts = []
-        for idx1, tpl in enumerate(payload.items()):
-            strKey, strVal = tpl
-            lstParts.append((strKey, (None, strVal)))
-
-        # repeating multipart field to bundle up to 10 animation clips in one job
-        if lstAnimPresets:
-            for idx1, animId in enumerate(lstAnimPresets):
-                lstParts.append(("animation_preset", (None, animId)))
-            if inPlace:
-                lstParts.append(("in_place", (None, "true")))
 
         rsp = requests.post(
-            f"{BASE_URL}/rigging",
-            headers=HEADERS,
-            files=lstParts,
-            timeout=120
+            f"{BASE_URL}/animations/rig",
+            headers={**HEADERS, "Content-Type": "application/json"},
+            json=dctBody,
+            timeout=120,
         )
-        job = rsp.json()
-        if job.get("error"):
-            raise RuntimeError(f"rigging submit error: {job}")
+        res = rsp.json()
+        if res.get("code") != 0:
+            raise RuntimeError(f"tripo rig submit error: {res}")
 
-        print(f"\trigging submitted, consumed={job.get('consumed')}")
-        tskUuid = job["uuid"]
-        subKey  = job["jobs"]["subscription_key"]
-        return tskUuid, subKey
+        tskRigId = res["data"]["task_id"]
+        print(f"\trig submitted, task_id={tskRigId}")
+        return tskRigId
     except Exception as exc:
         stackTrace(exc)
         print("rigCharacter failed")
         raise
 
 
+# step 3: applying 1..5 preset animations onto rigged task
+def retargetAnimations(
+    tskRigId:       str,
+    lstAnimPresets: list[str],
+    outFormat:      str  = "glb",
+    inPlace:        bool = True,
+) -> str:
+    try:
+        if len(lstAnimPresets) > 5:
+            raise ValueError("tripo retarget accepts max 5 presets per request")
+
+        dctBody = {
+            "input":            tskRigId,
+            "out_format":       outFormat,
+            "animate_in_place": inPlace,
+        }
+        # api requires animation (single) or animations (list), mutually exclusive
+        if len(lstAnimPresets) == 1:
+            dctBody["animation"] = lstAnimPresets[0]
+        else:
+            dctBody["animations"] = lstAnimPresets
+
+        rsp = requests.post(
+            f"{BASE_URL}/animations/retarget",
+            headers={**HEADERS, "Content-Type": "application/json"},
+            json=dctBody,
+            timeout=120,
+        )
+        res = rsp.json()
+        if res.get("code") != 0:
+            raise RuntimeError(f"tripo retarget submit error: {res}")
+
+        tskAnimId = res["data"]["task_id"]
+        print(f"\tretarget submitted, task_id={tskAnimId}")
+        return tskAnimId
+    except Exception as exc:
+        stackTrace(exc)
+        print("retargetAnimations failed")
+        raise
+
 
 def runPipeline(
-    lstPthImg:       list[Path],
-    prompt:          str,
+    pthImg:          Path,
     dirOut:          Path,
+    faceLimit:       int              = 2000,
     doRig:           bool             = False,
     lstAnimPresets:  list[str] | None = None,
     inPlace:         bool             = True,
-    assetIdExisting: str              = ""
+    tskMeshExisting: str              = "",
+    tskRigExisting:  str              = "",
 ):
     try:
         dirOut.mkdir(parents=True, exist_ok=True)
         pthMeta = dirOut / "manifest.json"
         dctMeta = {}
-        # preserving mesh_files metadata when reusing existing manifest
+        # preserving metadata when reusing existing manifest
         if pthMeta.exists():
             dctMeta = json.loads(pthMeta.read_text(encoding="utf-8"))
 
-        if assetIdExisting:
-            # skipping mesh generation when reusing confirmed rodin asset
-            tskMesh = assetIdExisting
-            dctMeta["mesh_uuid"] = tskMesh
-            print(f"reusing existing mesh asset_id={tskMesh}")
+        if tskMeshExisting:
+            # skipping mesh generation when reusing confirmed tripo task_id
+            tskMesh = tskMeshExisting
+            dctMeta["mesh_task_id"] = tskMesh
+            print(f"reusing existing mesh task_id={tskMesh}")
         else:
-            print("step 1: submitting image-to-3d job")
-            tskMesh, subMesh = meshFromPng1(lstPthImg, prompt)
+            print("step 1: submitting tripo image-to-3d job")
+            tskMesh = meshFromPngTripo(
+                pthImg,
+                model="P2-20260801",
+                faceLimit=faceLimit,
+                isQuad=False,
+            )
+            print(f"\tmesh task_id={tskMesh}")
 
-            # tskMesh, subMesh = meshFromPngPolygen(
-            #     lstPthImg,
-            #     prompt,
-            #     faceCount=1800,
-            #     meshMode="Quad",
-            # )
-
-
-            print(f"\tmesh uuid={tskMesh}")
-
-            pollTask(subMesh)
-            lstMesh = downloadTask(tskMesh, dirOut / "mesh")
+            dctMeshData = pollTask(tskMesh)
+            lstMesh     = downloadTaskOutput(dctMeshData, dirOut / "mesh", stem="mesh_lowpoly")
 
             lstMeshStr = []
             for idx1, pth in enumerate(lstMesh):
                 lstMeshStr.append(str(pth))
 
-            dctMeta["mesh_uuid"]  = tskMesh
-            dctMeta["mesh_files"] = lstMeshStr
-            # saving uuid immediately so rigging can retry without regenerating mesh
+            dctMeta["mesh_task_id"] = tskMesh
+            dctMeta["mesh_files"]   = lstMeshStr
+            # saving task_id immediately so rigging can retry without regenerating mesh
             pthMeta.write_text(json.dumps(dctMeta, indent=2), encoding="utf-8")
 
         if not doRig:
             print("stopping after mesh step (inspect glb before spending rigging credits)")
             return dctMeta
 
-        print("step 2: submitting rigging job")
-        tskRig, subRig = rigCharacter(
-            tskMesh,
-            lstAnimPresets=lstAnimPresets,
-            inPlace=inPlace
-        )
-        print(f"\trig uuid={tskRig}")
+        if tskRigExisting:
+            tskRig = tskRigExisting
+            dctMeta["rig_task_id"] = tskRig
+            print(f"reusing existing rig task_id={tskRig}")
+        else:
+            print("step 2: submitting rigging job")
+            tskRig = rigCharacter(tskMesh, spec="tripo", outFormat="glb")
+            dctRigData = pollTask(tskRig)
+            lstRig     = downloadTaskOutput(dctRigData, dirOut / "rigged", stem="rigged_base")
 
-        pollTask(subRig)
-        lstRig = downloadTask(tskRig, dirOut / "rigged")
+            lstRigStr = []
+            for idx1, pth in enumerate(lstRig):
+                lstRigStr.append(str(pth))
 
-        lstRigStr = []
-        for idx1, pth in enumerate(lstRig):
-            lstRigStr.append(str(pth))
+            dctMeta["rig_task_id"] = tskRig
+            dctMeta["rig_files"]   = lstRigStr
+            pthMeta.write_text(json.dumps(dctMeta, indent=2), encoding="utf-8")
 
-        dctMeta["rig_uuid"]  = tskRig
-        dctMeta["rig_files"] = lstRigStr
+        if not lstAnimPresets:
+            return dctMeta
+
+        print("step 3: submitting animation retarget job")
+        tskAnim     = retargetAnimations(tskRig, lstAnimPresets, outFormat="glb", inPlace=inPlace)
+        dctAnimData = pollTask(tskAnim)
+        lstAnim     = downloadTaskOutput(dctAnimData, dirOut / "rigged", stem="rigged_animated")
+
+        lstAnimStr = []
+        for idx1, pth in enumerate(lstAnim):
+            lstAnimStr.append(str(pth))
+
+        dctMeta["anim_task_id"] = tskAnim
+        dctMeta["anim_files"]   = lstAnimStr
         pthMeta.write_text(json.dumps(dctMeta, indent=2), encoding="utf-8")
         return dctMeta
     except Exception as exc:
@@ -354,60 +337,34 @@ def runPipeline(
 
 if __name__ == "__main__":
     pthImg = Path("2d-stylized-faceted-low-poly--a-pose.png")
-    dirOut = Path("out")
-    prompt = (
-        "stylized low-poly flat-shaded young woman character in symmetric A-pose, "
-        "clean hard-edged polygonal facets, untextured matte solid color blocks, "
-        "chunky faceted blonde hair, solid light-gray t-shirt, solid slate-blue pants, "
-        "off-white sneakers"
-    )
+    dirOut = Path("out-2")
 
-    # pass 1: generate and inspect raw mesh first (doRig=False)
-    if True:
+    # pass 1: generate and inspect raw low-poly mesh first (doRig=False)
+    if False:
         runPipeline(
-            lstPthImg=[pthImg],
-            prompt=prompt,
+            pthImg=pthImg,
             dirOut=dirOut,
+            faceLimit=2000,
             doRig=False,
             lstAnimPresets=None,
-            assetIdExisting=""
+            tskMeshExisting="",
         )
 
-    # pass 2a: list valid human_XXXXXX animation ids (0 credits)
-    if False:
-        listAnimations(category="human")
-        """
-            human_000089   | walking                | travel   |  1.0s | Walking
-            human_000030   | joyful jump            | in_place |  1.9s | Joyful jump, jumping happily
-
-            human_000092   | idle                   | in_place | 16.6s | Standing idle
-            human_000047   | running jump           | travel   |  0.9s | Running jump
-            human_000052   | salute                 | in_place |  2.8s | Saluting
-            human_000079   | salsa dancing          | in_place |  4.5s | Salsa dancing
-            human_000118   | sprint loop            | in_place |  0.6s | Sprints forward.
-
-            human_000142   | sit                    | in_place |  1.6s | Remains seated.
-            human_000148   | sleep                  | in_place |  1.7s | Lies on one side.
-        """
-
-    # pass 2b: paste chosen human_XXXXXX ids into lstAnimPresets and flip to True
-    if False:
+    # pass 2: paste mesh_task_id from out/manifest.json and flip to True
+    # biped presets (max 5 per call): 
+    #   preset:idle, preset:walk, preset:run, preset:jump, preset:slash, preset:fall, preset:climb, preset:dive
+    if True:
         runPipeline(
-            lstPthImg=[pthImg],
-            prompt=prompt,
+            pthImg=pthImg,
             dirOut=dirOut,
             doRig=True,
             lstAnimPresets=[
-                "human_000089",
-                "human_000030",
-                "human_000092",
-                "human_000047",
-                "human_000052",
-                "human_000079",
-                "human_000118",
-                "human_000142",
-                "human_000148",
+                "preset:idle",
+                "preset:walk",
+                "preset:run",
+                "preset:jump",
             ],
             inPlace=True,
-            assetIdExisting="369e0afa-62e0-4c0e-82aa-939750498553"
+            tskMeshExisting="0f75e158-be98-4d13-b4ef-80cc23175351",
+            tskRigExisting="",
         )

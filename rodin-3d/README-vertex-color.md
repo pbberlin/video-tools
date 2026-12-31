@@ -9,10 +9,10 @@ What is stored in the final `.glb` file:
 
 - **Color (depends on which of the 3 output files you open):**
 
-  1. `ducky_flat_basecolor.glb` (`flattenGlbKeepBaseColor`): **Flat faceted lighting + 2D color image.** Vertices store no colors; instead, each triangle maps onto a single 2D color image (`baseColorTexture`) via UV coordinates. Fine painted details (eyes, eyebrows, lips) render sharply inside individual triangles while 3D lighting stays flat and matte.
+
+  1. `z1-solid.glb`    (`isFlatColor=True`): **Flat solid color per triangle.** No image textures exist in the file. All 3 private corner points of a triangle store the identical RGB value, so the triangle renders as one uniform solid color.
+
+  2. `z2-gradient.glb` (`isFlatColor=False`): **Gradient per triangle.** No image textures exist in the file. Each of the 3 corner points of a triangle can store a different RGB value, and the GPU renders a smooth linear color gradient across the triangle between its 3 corners.
 
 
-  2. `ducky_vcol_solid.glb` (`isFlatColor=True`): **Flat solid color per triangle.** No image textures exist in the file. All 3 private corner points of a triangle store the identical RGB value, so the triangle renders as one uniform solid color.
-
-  3. `ducky_vcol_grad.glb` (`isFlatColor=False`): **Gradient per triangle.** No image textures exist in the file. Each of the 3 corner points of a triangle can store a different RGB value, and the GPU renders a smooth linear color gradient across the triangle between its 3 corners.
-
+  3. `z3-_basecolor.glb` (`flattenGlbKeepBaseColor`): **Flat faceted lighting + 2D color image.** Vertices store no colors; instead, each triangle maps onto a single 2D color image (`baseColorTexture`) via UV coordinates. Fine painted details (eyes, eyebrows, lips) render sharply inside individual triangles while 3D lighting stays flat and matte.

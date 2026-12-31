@@ -3,4 +3,5 @@ dupes.json
 **/__pycache__
 tmp-**
 .env
-**/out/**
+**/out-1/**
+**/out-2/**

@@ -762,7 +762,8 @@ def flattenGlbKeepBaseColor(
 
 
 if __name__ == "__main__":
-    pthIn  = Path("out/xx/rigged/base_basic_shaded.glb")
+    pthIn  = Path("out-2/mesh/mesh_lowpoly.glb")
+    pthIn  = Path("out-2/rigged/rigged_animated.glb")
 
     # isFlatColor=True:  solid color per polygon
     # isFlatColor=False: simple gradient across polygons
@@ -770,19 +771,19 @@ if __name__ == "__main__":
     # useUnlit=True:     self-lit via KHR_materials_unlit (visible without lights)
     convertGlbToVertexColors(
         pthIn,
-        Path("out/xx/rigged/ducky_vcol_solid.glb"),
+        pthIn.with_name("z1-solid.glb")  ,
         isFlatColor=True,
         useUnlit=False,
     )
     convertGlbToVertexColors(
         pthIn,
-        Path("out/xx/rigged/ducky_vcol_grad.glb"),
+        pthIn.with_name("z2-gradient.glb")  ,
         isFlatColor=False,
         useUnlit=False,
     )
     flattenGlbKeepBaseColor(
         pthIn,
-        Path("out/xx/rigged/ducky_flat_basecolor.glb"),
+        pthIn.with_name("z3-_basecolor.glb")  ,
         roughness=0.95,
         useUnlit=False,
     )
