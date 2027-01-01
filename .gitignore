@@ -5,3 +5,4 @@ tmp-**
 .env
 **/out-1/**
 **/out-2/**
+**/aligned_for_tripo/**
