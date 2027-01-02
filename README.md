@@ -3,16 +3,19 @@
 * ffmpeg must be installed and in PATH
 * Python must be installed
 
+
+---
+
+
 * `mpv` - setup 
 
 
 * `project root dir`
-   * Download from youtube - low or high resolution - `yt.bat`, `yt1.bat`
+   * `yt.bat`, `yt1.bat` - download from youtube - low or high resolution
 
-   * Extract MP3 from video - `conv2mp3-dir.sh`
+   * `conv2mp3-dir.sh` - extract MP3 from video
 
-   * Re-encode to `H.256` compression.
-      * `conv2h256-dir.sh`
+   * `conv2h256-dir.sh` - re-encode to `H.256` compression.
       * Saves two thirds
       * Editing impossible
 
