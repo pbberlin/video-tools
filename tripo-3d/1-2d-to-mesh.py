@@ -1,4 +1,5 @@
 # https://developers.tripo3d.ai/en/billing
+# https://developers.tripo3d.ai/en/usage
 # https://platform.tripo3d.ai/api-keys
 # uv pip install --system --break-system-packages -U python-dotenv requests
 
@@ -136,15 +137,14 @@ def findExistingStem(dirSub: Path, stem: str) -> Path | None:
 
 
 # pausing before rigging so user can abort if mesh was not inspected
-def warnBeforeRigging(pthMesh: Path, secDelay: int = 20) -> None:
+def warnBeforeRigging(pthMesh: Path, secDelay: int = 120) -> None:
     print("")
     print("=" * 72)
     print(f"WARNING: mesh already exists at {pthMesh}")
     print(f"rigging is NOW taking place in {secDelay} seconds.")
     print("have you inspected the previously generated model?")
-    print("press Ctrl+C to abort before spending rigging credits.")
     print("=" * 72)
-    lstSecs = list(range(secDelay, 0, -1))
+    lstSecs = list(range(secDelay, 0, -2))
     for idx1, secLeft in enumerate(lstSecs):
         print(f"\tstarting rig in {secLeft:2}s... (Ctrl+C to abort)", flush=True)
         time.sleep(1)
@@ -170,7 +170,7 @@ def uploadImage(pth: Path) -> str:
             raise RuntimeError(f"tripo upload error: {res}")
 
         tok = res["data"]["file_token"]
-        print(f"\tuploaded {pth.name} -> {tok}")
+        print(f"\tuploaded {pth.name:24s} -> {tok}")
         return tok
     except Exception as exc:
         stackTrace(exc)
@@ -204,6 +204,7 @@ def mesh_fromMulti(
       pth = dctViewPaths[kView]
       tok = uploadImage(pth)
       lstInputs.append({kView: tok})
+
 
     dctBody = {
       "inputs":            lstInputs,
@@ -301,7 +302,7 @@ def pollTask(tskId: str, secWait: int = 3, cntMax: int = 200) -> dict:
             dctData = res.get("data", {})
             st      = dctData.get("status", "unknown")
             prog    = dctData.get("progress", 0)
-            print(f"\tpoll {idx1:3}: status={st} progress={prog}%")
+            print(f"\tpoll {idx1:3}: status={st} progress={int(prog):-2d}%")
 
             if st == "success":
                 credits = dctData.get("credits_consumed")
@@ -619,5 +620,5 @@ if __name__ == "__main__":
             "preset:jump",
         ],
         inPlace=True,
-        secRigWarning=20,
+        secRigWarning=120,
     )

@@ -3,6 +3,6 @@ dupes.json
 **/__pycache__
 tmp-**
 .env
-**/out-1/**
-**/out-2/**
+**/out-??/**
+**/out-??-??-??????/**
 **/aligned_for_tripo/**
