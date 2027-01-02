@@ -1,5 +1,62 @@
 # Video tools
 
+* ffmpeg must be installed and in PATH
+* Python must be installed
+
+* `mpv` - setup 
+
+
+* `project root dir`
+   * Download from youtube - low or high resolution - `yt.bat`, `yt1.bat`
+
+   * Extract MP3 from video - `conv2mp3-dir.sh`
+
+   * Re-encode to `H.256` compression.
+      * `conv2h256-dir.sh`
+      * Saves two thirds
+      * Editing impossible
+
+
+* `scripts-1` - bash scripts
+   * convert to `mkv`
+   * re-encode with group of pictures equals 1 - for precise cutting in lossless cut
+   * unify video resolution with padding 
+   * resize all images with padding
+   * images to zoom-in video
+   * concenate with re-encoding - old
+   * restore - back to group of pictures 250 and 3 b-frames
+   * change colors - using a LUT file
+
+* `scripts-2` - python scripts - superceding bash
+   * Concatenate - combine videos in directory, re-encode based on the first
+   * Chain still images into video
+   * Overlay text onto video
+   * Prepend and append text on black background
+   * Typewriter - render letter-by-letter with clicking sound 
+   * `Manim` example
+      * https://www.manim.community/awesome/
+
+   * Create thumbnails
+   * Find and remove duplicates by phash
+
+   * vdf - videoduplicatefinder
+   * `english-subtitles-from-czech` - Create English subtitles from Czech audio - results are bad
+
+
+   * `streaming` chunking for network playback - see below
+
+* `tripo-3d` - creating 3d meshes from 2d images
+
+* `fonts` - just a helper
+
+
+
+
+---
+
+some details 
+
+
 ## Youtube downloader
 
 * Download any youtube video in various resolutions
@@ -50,40 +107,6 @@ into a streamable set of partitioned video files
 * For this to work, `index.m3u8`... files have to reside on a http(s) server  
 and have to emit an `allow cross domain` access header
 
-## Convert to H.256
-
-Re-encode existing `MPEG` files to `H.256` compression.
-
-Saves about two thirds of files.  
-Editing becomes impossible.
-
-See `conv2h256-dir.sh`
-
-## Scaling
-
-```bash
-ffmpeg -i input.mp4 -vf  scale=640:480 output.mp4
-ffmpeg -i input.mp4 -vf scale=1280:720 output.mp4
-```
-
-## Rotate a video
-
-<https://stackoverflow.com/questions/3937387/rotating-videos-with-ffmpeg>
-
-```bash
-
-# recode
-ffmpeg -i input.mp4 -vf "transpose=1" output.mp4
-
-# recode, maintaining aspect ratio
-#  https://stackoverflow.com/questions/8218363/maintaining-aspect-ratio-with-ffmpeg
-ffmpeg -i input.mp4 -vf "transpose=2, scale=640:-2"   output-keep-2.mp4
-ffmpeg -i input.mp4 -vf "transpose=2, scale=1080:-1"  output-keep-3.mp4
-
-
-# only change metadata
-ffmpeg -display_rotation 270 -i input.mp4 -codec copy output.mp4
-```
 
 ## Advanced
 
@@ -104,7 +127,7 @@ For linux bash replace it with `\`.
    * all still images need to be resized to the destination video with and height
    * then the still can be made into small video clip with "camera pan"
 
-* `02-cutouts--frame-blend-interpolate.sh`
+* `02-cutouts--interpolate-frame-blend.sh`
    * some clips are very short - we want to lenghten them to fit the flow of the other clips
    * we compute intermediate frames and generate a longer clip
 
@@ -120,4 +143,35 @@ For linux bash replace it with `\`.
 
 * `reverse.sh` - make the clip play backward
 
-see more in advanced/README.md
+
+
+## Basic operations
+
+
+### Scaling
+
+```bash
+ffmpeg -i input.mp4 -vf  scale=640:480 output.mp4
+ffmpeg -i input.mp4 -vf scale=1280:720 output.mp4
+```
+
+
+### Rotate a video
+
+<https://stackoverflow.com/questions/3937387/rotating-videos-with-ffmpeg>
+
+```bash
+
+# recode
+ffmpeg -i input.mp4 -vf "transpose=1" output.mp4
+
+# recode, maintaining aspect ratio
+#  https://stackoverflow.com/questions/8218363/maintaining-aspect-ratio-with-ffmpeg
+ffmpeg -i input.mp4 -vf "transpose=2, scale=640:-2"   output-keep-2.mp4
+ffmpeg -i input.mp4 -vf "transpose=2, scale=1080:-1"  output-keep-3.mp4
+
+
+# only change metadata
+ffmpeg -display_rotation 270 -i input.mp4 -codec copy output.mp4
+```
+

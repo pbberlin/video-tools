@@ -1,3 +1,6 @@
+# use instead concat-reenc.py
+
+
 # stackoverflow.com/questions/7333232/
 # simple concatenation - result suffers from itchy playpack
 #   only use with clips that have been preprocessed with dense b-frames
