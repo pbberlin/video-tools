@@ -1,5 +1,11 @@
 # Video tools
 
+* Hotchpotch
+   * playback, streaming
+   * edit video, audio, images
+   * 3d animations
+   * cleaning up
+
 * ffmpeg must be installed and in PATH
 * Python must be installed
 
@@ -36,6 +42,7 @@
    * Overlay text onto video
    * Prepend and append text on black background
    * Typewriter - render letter-by-letter with clicking sound 
+
    * `Manim` example
       * https://www.manim.community/awesome/
 
@@ -45,8 +52,7 @@
    * vdf - videoduplicatefinder
    * `english-subtitles-from-czech` - Create English subtitles from Czech audio - results are bad
 
-
-   * `streaming` chunking for network playback - see below
+* `streaming` chunking for network playback - see below
 
 * `tripo-3d` - creating 3d meshes from 2d images
 
