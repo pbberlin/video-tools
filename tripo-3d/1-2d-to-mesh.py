@@ -61,11 +61,17 @@ def normalizeInputs(inpImages: Path | dict[str, Path | None]) -> dict[str, Path]
         raise
 
 
-# hashing image bytes and model so identical runs reuse output dir
-def computeInputHash(dctViews: dict[str, Path], model: str) -> str:
+# hashing image bytes, model, quad mode, and faceLimit so matching runs reuse output dir
+def computeInputHash(
+    dctViews:  dict[str, Path],
+    model:     str,
+    isQuad:    bool,
+    faceLimit: int | None,
+) -> str:
     try:
         hasher  = hashlib.sha256()
-        hasher.update(model.encode("utf-8"))
+        strCfg  = f"{model}|quad={isQuad}|faces={faceLimit}"
+        hasher.update(strCfg.encode("utf-8"))
         lstKeys = sorted(dctViews.keys())
         for idx1, kView in enumerate(lstKeys):
             pth = dctViews[kView]
@@ -83,11 +89,13 @@ def computeInputHash(dctViews: dict[str, Path], model: str) -> str:
 def resolveOutDir(
     dctViews:  dict[str, Path],
     model:     str,
+    isQuad:    bool,
+    faceLimit: int | None,
     dirRoot:   Path = Path("."),
     strPrefix: str  = "out",
 ) -> tuple[Path, str]:
     try:
-        strHash     = computeInputHash(dctViews, model)
+        strHash     = computeInputHash(dctViews, model, isQuad, faceLimit)
         strModelTag = "v35" if model.startswith("v3.5") else "p2"
         maxIdx      = 0
 
@@ -126,9 +134,13 @@ def resolveOutDir(
         raise
 
 
-# checking existing glb or fbx artifact by stem
-def findExistingStem(dirSub: Path, stem: str) -> Path | None:
-    lstExts = [".glb", ".fbx"]
+# checking existing fbx or glb artifact by stem (preferring expected format first)
+def findExistingStem(dirSub: Path, stem: str, preferFormat: str = "glb") -> Path | None:
+    if preferFormat == "fbx":
+        lstExts = [".fbx", ".glb"]
+    else:
+        lstExts = [".glb", ".fbx"]
+
     for idx1, strExt in enumerate(lstExts):
         pth = dirSub / f"{stem}{strExt}"
         if pth.exists():
@@ -140,9 +152,9 @@ def findExistingStem(dirSub: Path, stem: str) -> Path | None:
 def warnBeforeRigging(pthMesh: Path, secDelay: int = 120) -> None:
     print("")
     print("=" * 72)
-    print(f"WARNING: mesh already exists at {pthMesh}")
+    print(f"WARNING: local mesh ready at {pthMesh}")
     print(f"rigging is NOW taking place in {secDelay} seconds.")
-    print("have you inspected the previously generated model?")
+    print("have you inspected / edited the model?")
     print("=" * 72)
     lstSecs = list(range(secDelay, 0, -2))
     for idx1, secLeft in enumerate(lstSecs):
@@ -150,19 +162,32 @@ def warnBeforeRigging(pthMesh: Path, secDelay: int = 120) -> None:
         time.sleep(1)
 
 
-# uploading local image to obtain short-lived file_token
-def uploadImage(pth: Path) -> str:
+# uploading local image or 3d model (.glb/.fbx/.obj) to obtain short-lived file_token
+def uploadFile(pth: Path) -> str:
     try:
-        strMime = "image/png"
-        if pth.suffix.lower() in (".jpg", ".jpeg"):
-            strMime = "image/jpeg"
+        if not pth.exists():
+            raise FileNotFoundError(f"missing file for upload: {pth}")
+
+        extLow   = pth.suffix.lower()
+        dctMimes = {
+            ".png":  "image/png",
+            ".jpg":  "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".glb":  "model/gltf-binary",
+            ".gltf": "model/gltf+json",
+            ".fbx":  "application/octet-stream",
+            ".obj":  "application/octet-stream",
+            ".stl":  "application/octet-stream",
+        }
+        strMime = dctMimes.get(extLow, "application/octet-stream")
 
         with pth.open("rb") as fh:
             rsp = requests.post(
                 f"{BASE_URL}/files",
                 headers=HEADERS,
                 files={"file": (pth.name, fh, strMime)},
-                timeout=120,
+                timeout=180,
             )
 
         res = rsp.json()
@@ -170,99 +195,113 @@ def uploadImage(pth: Path) -> str:
             raise RuntimeError(f"tripo upload error: {res}")
 
         tok = res["data"]["file_token"]
-        print(f"\tuploaded {pth.name:24s} -> {tok}")
+        print(f"\tuploaded {pth.name:28s} -> {tok}")
         return tok
     except Exception as exc:
         stackTrace(exc)
-        print("uploadImage failed")
+        print("uploadFile failed")
+        raise
+
+
+# backward-compatible alias
+uploadImage = uploadFile
+
+
+# importing local 3d model as task_id (needed only if retargeting a local rigged file without task_id)
+def importModel(pthModel: Path) -> str:
+    try:
+        tok = uploadFile(pthModel)
+        rsp = requests.post(
+            f"{BASE_URL}/models/import",
+            headers={**HEADERS, "Content-Type": "application/json"},
+            json={"input": tok},
+            timeout=120,
+        )
+        res = rsp.json()
+        if res.get("code") != 0:
+            raise RuntimeError(f"tripo model import error: {res}")
+
+        tskImp = res["data"]["task_id"]
+        print(f"\timport submitted, task_id={tskImp}")
+        pollTask(tskImp)
+        return tskImp
+    except Exception as exc:
+        stackTrace(exc)
+        print("importModel failed")
         raise
 
 
 # multiview low-poly job
-#   front required + at least one of left/right/back
-#   strictly aligned views
-#
-# Alternatively - use tripo model "v3.5-20261108"
-#   - omit quad, 
-#   - face_limit ≥ 20,000 or omit 
-#   - later: retopologize everything but face in blender
 def mesh_fromMulti(
-  dctViewPaths: dict[str, Path],          # e.g. {"front": pthFront, "left": pthSide, "back": pthBack}
-  model:        str        = "P2-20260801",
-  faceLimit:    int | None = 6000,
-  isQuad:       bool       = False,
+    dctViewPaths: dict[str, Path],
+    model:        str        = "P2-20260801",
+    faceLimit:    int | None = 3500,
+    isQuad:       bool       = False,
 ) -> str:
+    try:
+        if "front" not in dctViewPaths or len(dctViewPaths) < 2:
+            raise ValueError("multiview requires 'front' plus at least one of 'left', 'right', 'back'")
+
+        lstInputs = []
+        lstKeys   = list(dctViewPaths.keys())
+        for idx1, kView in enumerate(lstKeys):
+            pth = dctViewPaths[kView]
+            tok = uploadFile(pth)
+            lstInputs.append({kView: tok})
+
+        dctBody = {
+            "inputs":            lstInputs,
+            "model":             model,
+            "pbr":               False,            # omitting glossy normal/metallic maps for stylized look
+            "texture":           True,
+            "texture_quality":   "detailed",       # 4K so the face UV patch stays sharp
+            "texture_alignment": "original_image", # prioritize 2D reference colors/features
+            "delight":           False,            # keep stylized shading from 2D art
+        }
+        if faceLimit is not None:
+            dctBody["face_limit"] = faceLimit
+        if model == "P2-20260801" and isQuad:
+            dctBody["quad"] = True
+
+        print(f" requesting from {BASE_URL}/generation/multiview-to-model")
+        rsp = requests.post(
+            f"{BASE_URL}/generation/multiview-to-model",
+            headers={**HEADERS, "Content-Type": "application/json"},
+            json=dctBody,
+            timeout=120,
+        )
+        res = rsp.json()
+        if res.get("code") != 0:
+            raise RuntimeError(f"tripo multiview-to-model error: {res}")
+
+        return res["data"]["task_id"]
+    except Exception as exc:
+        stackTrace(exc)
+        print("mesh_fromMulti failed")
+        raise
 
 
-  try:
-    if "front" not in dctViewPaths or len(dctViewPaths) < 2:
-      raise ValueError("multiview requires 'front' plus at least one of 'left', 'right', 'back'")
-
-    lstInputs = []
-    lstKeys   = list(dctViewPaths.keys())
-    for idx1, kView in enumerate(lstKeys):
-      pth = dctViewPaths[kView]
-      tok = uploadImage(pth)
-      lstInputs.append({kView: tok})
-
-
-    dctBody = {
-      "inputs":            lstInputs,
-      "model":             model,
-      "pbr":                False,           # omitting glossy normal/metallic maps for stylized look
-      "texture":            True,
-      "texture_quality":   "detailed",       # 4K so the face UV patch stays sharp
-      "texture_alignment": "original_image", # prioritize 2D reference colors/features
-      "delight":            False,           # keep stylized shading from 2D art
-    }
-    # omitting face_limit when None (required for v3.5 default)
-    if faceLimit is not None:
-      dctBody["face_limit"] = faceLimit
-    if model == "P2-20260801" and isQuad:
-      dctBody["quad"] = True
-
-    print(f" requesting from {BASE_URL}/generation/multiview-to-model")
-    rsp = requests.post(
-      f"{BASE_URL}/generation/multiview-to-model",
-      headers={**HEADERS, "Content-Type": "application/json"},
-      json=dctBody,
-      timeout=120,
-    )
-    res = rsp.json()
-    if res.get("code") != 0:
-      raise RuntimeError(f"tripo multiview-to-model error: {res}")
-
-    return res["data"]["task_id"]
-  except Exception as exc:
-    stackTrace(exc)
-    print("mesh_fromMulti failed")
-    raise
-
-
-
-# single a-pose front impage input
+# single a-pose front image input
 def mesh_fromSingleImg(
     pthImg:    Path,
     model:     str        = "P2-20260801",
-    faceLimit: int | None = 2000,
+    faceLimit: int | None = 3500,
     isQuad:    bool       = False,
 ) -> str:
     try:
-        tok = uploadImage(pthImg)
+        tok = uploadFile(pthImg)
 
         dctBody = {
-            "input":              tok,
-            "model":              model,       # P2-20260801 (low-poly/quad) or P1-20260311 (low-poly)
-            "pbr":                False,       # omitting glossy normal/metallic maps for stylized look
-            "texture":            True,
-            "texture_quality":   "detailed",       # 4K so the face UV patch stays sharp
-            "texture_alignment": "original_image", # prioritize 2D reference colors/features
-            "delight":            False,           # keep stylized shading from 2D art
+            "input":             tok,
+            "model":             model,
+            "pbr":               False,
+            "texture":           True,
+            "texture_quality":   "detailed",
+            "texture_alignment": "original_image",
+            "delight":           False,
         }
-        # P2: 48..50000 tris (48..25000 if quad=True); v3.5: >=20000 or omit
         if faceLimit is not None:
             dctBody["face_limit"] = faceLimit
-        # enabling quad forces fbx output; keep False for direct glb
         if model == "P2-20260801" and isQuad:
             dctBody["quad"] = True
 
@@ -277,13 +316,11 @@ def mesh_fromSingleImg(
         if res.get("code") != 0:
             raise RuntimeError(f"tripo image-to-model error: {res}")
 
-        tskId = res["data"]["task_id"]
-        return tskId
+        return res["data"]["task_id"]
     except Exception as exc:
         stackTrace(exc)
         print("mesh_fromSingleImg failed")
         raise
-
 
 
 # polling async task until completion
@@ -340,7 +377,7 @@ def downloadTaskOutput(dctTaskData: dict, dirOut: Path, stem: str) -> list[Path]
             if strLow.endswith(".fbx"):
                 strExt = ".fbx"
 
-            pth = dirOut / f"{stem}{strExt}"
+            pth    = dirOut / f"{stem}{strExt}"
             binRsp = requests.get(urlModel, timeout=180)
             binRsp.raise_for_status()
             pth.write_bytes(binRsp.content)
@@ -363,19 +400,24 @@ def downloadTaskOutput(dctTaskData: dict, dirOut: Path, stem: str) -> list[Path]
         raise
 
 
-# step 2: inserting humanoid skeleton via tripo auto-rig
+# step 2: inserting humanoid skeleton via tripo auto-rig (accepts file_token or Path)
 def rigCharacter(
-    tskMeshId: str,
+    inpModel:  str | Path,
     spec:      str = "tripo",
     outFormat: str = "glb",
 ) -> str:
     try:
+        if isinstance(inpModel, Path):
+            tokModel = uploadFile(inpModel)
+        else:
+            tokModel = inpModel
+
         dctBody = {
-            "input":      tskMeshId,
+            "input":      tokModel,
             "model":      "v3.0-20260909", # recommended humanoid rig model
             "rig_type":   "biped",
             "spec":       spec,            # tripo | mixamo | unity | unreal | vrm
-            "out_format": outFormat,
+            "out_format": outFormat,       # "fbx" when quad=True else "glb"
         }
 
         rsp = requests.post(
@@ -389,7 +431,7 @@ def rigCharacter(
             raise RuntimeError(f"tripo rig submit error: {res}")
 
         tskRigId = res["data"]["task_id"]
-        print(f"\trig submitted, task_id={tskRigId}")
+        print(f"\trig submitted (out_format={outFormat}), task_id={tskRigId}")
         return tskRigId
     except Exception as exc:
         stackTrace(exc)
@@ -397,7 +439,7 @@ def rigCharacter(
         raise
 
 
-# step 3: applying 1..5 preset animations onto rigged task
+# step 3: applying 1..5 preset animations onto rigged task_id
 def retargetAnimations(
     tskRigId:       str,
     lstAnimPresets: list[str],
@@ -413,7 +455,6 @@ def retargetAnimations(
             "out_format":       outFormat,
             "animate_in_place": inPlace,
         }
-        # api requires animation (single) or animations (list), mutually exclusive
         if len(lstAnimPresets) == 1:
             dctBody["animation"] = lstAnimPresets[0]
         else:
@@ -430,7 +471,7 @@ def retargetAnimations(
             raise RuntimeError(f"tripo retarget submit error: {res}")
 
         tskAnimId = res["data"]["task_id"]
-        print(f"\tretarget submitted, task_id={tskAnimId}")
+        print(f"\tretarget submitted (out_format={outFormat}), task_id={tskAnimId}")
         return tskAnimId
     except Exception as exc:
         stackTrace(exc)
@@ -439,44 +480,46 @@ def retargetAnimations(
 
 
 def runPipeline(
-    inpImages:       Path | dict[str, Path | None],
-    dirOut:          Path | None      = None,
-    useV35:          bool             = False,
-    faceLimit:       int | None       = None,
-    isQuad:          bool             = False,
-    lstAnimPresets:  list[str] | None = None,
-    inPlace:         bool             = True,
-    secRigWarning:   int              = 20,
+    inpImages:      Path | dict[str, Path | None],
+    dirOut:         Path | None      = None,
+    pthCustomMesh:  Path | None      = None, # optional Blender-edited .fbx/.glb override
+    useV35:         bool             = False,
+    faceLimit:      int | None       = None,
+    isQuad:         bool             = False,
+    lstAnimPresets: list[str] | None = None,
+    inPlace:        bool             = True,
+    secRigWarning:  int              = 20,
 ):
     try:
         dctViews = normalizeInputs(inpImages)
         isMulti  = len(dctViews) > 1
 
-        # selecting model and validating model-specific limits
         if useV35:
-            strModel  = "v3.5-20261108"
-            isQuadUse = False
+            strModel     = "v3.5-20261108"
+            isQuadUse    = False
             if faceLimit is not None and faceLimit < 20000:
                 raise ValueError("v3.5-20261108 requires faceLimit >= 20000 or None")
             faceLimitUse = faceLimit
         else:
-            strModel  = "P2-20260801"
-            isQuadUse = isQuad
+            strModel     = "P2-20260801"
+            isQuadUse    = isQuad
             if faceLimit is None:
-                faceLimitUse = 6000 if isMulti else 2000
+                faceLimitUse = 3500
             else:
                 faceLimitUse = faceLimit
 
-        if dirOut is None:
-            dirOut, strHash = resolveOutDir(dctViews, strModel)
-        else:
-            strHash = computeInputHash(dctViews, strModel)
+        # output format tied directly to quad mode
+        strOutFormat = "fbx" if isQuadUse else "glb"
 
-        print(f"output directory: {dirOut} (model={strModel}, multi={isMulti})")
+        if dirOut is None:
+            dirOut, strHash = resolveOutDir(dctViews, strModel, isQuadUse, faceLimitUse)
+        else:
+            strHash = computeInputHash(dctViews, strModel, isQuadUse, faceLimitUse)
+
+        print(f"output directory: {dirOut} (model={strModel}, multi={isMulti}, quad={isQuadUse}, fmt={strOutFormat})")
         dirOut.mkdir(parents=True, exist_ok=True)
         pthMeta = dirOut / "manifest.json"
         dctMeta = {}
-        # preserving metadata when reusing existing manifest
         if pthMeta.exists():
             dctMeta = json.loads(pthMeta.read_text(encoding="utf-8"))
 
@@ -487,14 +530,19 @@ def runPipeline(
 
         dctMeta["input_hash"]  = strHash
         dctMeta["model"]       = strModel
+        dctMeta["quad"]        = isQuadUse
+        dctMeta["face_limit"]  = faceLimitUse
+        dctMeta["out_format"]  = strOutFormat
         dctMeta["mode"]        = "multiview" if isMulti else "single"
         dctMeta["input_files"] = dctInputsStr
 
-        pthMesh = findExistingStem(dirOut / "mesh", "mesh_lowpoly")
-        tskMesh = dctMeta.get("mesh_task_id", "")
-
-        if pthMesh is not None and not tskMesh:
-            raise RuntimeError(f"mesh exists at {pthMesh} but mesh_task_id missing in {pthMeta}")
+        # resolving local mesh: explicit custom mesh override or generated mesh_lowpoly
+        if pthCustomMesh is not None:
+            if not pthCustomMesh.exists():
+                raise FileNotFoundError(f"missing pthCustomMesh: {pthCustomMesh}")
+            pthMesh = pthCustomMesh
+        else:
+            pthMesh = findExistingStem(dirOut / "mesh", "mesh_lowpoly", preferFormat=strOutFormat)
 
         if pthMesh is None:
             if isMulti:
@@ -525,23 +573,20 @@ def runPipeline(
 
             dctMeta["mesh_task_id"] = tskMesh
             dctMeta["mesh_files"]   = lstMeshStr
-            # saving task_id immediately so rigging can retry without regenerating mesh
             pthMeta.write_text(json.dumps(dctMeta, indent=2), encoding="utf-8")
-            print("stopping after mesh step (inspect glb, then re-run script to rig)")
+            print(f"stopping after mesh step (inspect/edit {strOutFormat} in Blender, then re-run to rig)")
             return dctMeta
 
-        print(f"reusing existing mesh: {pthMesh} (task_id={tskMesh})")
+        print(f"using local mesh file: {pthMesh}")
 
-        pthRig = findExistingStem(dirOut / "rigged", "rigged_base")
+        pthRig = findExistingStem(dirOut / "rigged", "rigged_base", preferFormat=strOutFormat)
         tskRig = dctMeta.get("rig_task_id", "")
-
-        if pthRig is not None and not tskRig:
-            raise RuntimeError(f"rig exists at {pthRig} but rig_task_id missing in {pthMeta}")
 
         if pthRig is None:
             warnBeforeRigging(pthMesh, secDelay=secRigWarning)
-            print("step 2: submitting rigging job")
-            tskRig     = rigCharacter(tskMesh, spec="tripo", outFormat="glb")
+            print("step 2: uploading local mesh and submitting rigging job")
+            tokMesh    = uploadFile(pthMesh)
+            tskRig     = rigCharacter(tokMesh, spec="tripo", outFormat=strOutFormat)
             dctRigData = pollTask(tskRig)
             lstRig     = downloadTaskOutput(dctRigData, dirOut / "rigged", stem="rigged_base")
 
@@ -549,22 +594,29 @@ def runPipeline(
             for idx1, pth in enumerate(lstRig):
                 lstRigStr.append(str(pth))
 
-            dctMeta["rig_task_id"] = tskRig
-            dctMeta["rig_files"]   = lstRigStr
+            dctMeta["rigged_from_file"] = str(pthMesh)
+            dctMeta["rig_task_id"]      = tskRig
+            dctMeta["rig_files"]        = lstRigStr
             pthMeta.write_text(json.dumps(dctMeta, indent=2), encoding="utf-8")
         else:
-            print(f"reusing existing rig: {pthRig} (task_id={tskRig})")
+            print(f"reusing existing rig: {pthRig}")
+            # retarget endpoint requires a task_id; re-importing local rig if task_id missing
+            if not tskRig and lstAnimPresets:
+                print("rig_task_id missing; importing local rigged file to obtain fresh task_id")
+                tskRig = importModel(pthRig)
+                dctMeta["rig_task_id"] = tskRig
+                pthMeta.write_text(json.dumps(dctMeta, indent=2), encoding="utf-8")
 
         if not lstAnimPresets:
             return dctMeta
 
-        pthAnim = findExistingStem(dirOut / "rigged", "rigged_animated")
+        pthAnim = findExistingStem(dirOut / "rigged", "rigged_animated", preferFormat=strOutFormat)
         if pthAnim is not None:
             print(f"animated output already exists: {pthAnim}")
             return dctMeta
 
         print("step 3: submitting animation retarget job")
-        tskAnim     = retargetAnimations(tskRig, lstAnimPresets, outFormat="glb", inPlace=inPlace)
+        tskAnim     = retargetAnimations(tskRig, lstAnimPresets, outFormat=strOutFormat, inPlace=inPlace)
         dctAnimData = pollTask(tskAnim)
         lstAnim     = downloadTaskOutput(dctAnimData, dirOut / "rigged", stem="rigged_animated")
 
@@ -583,36 +635,21 @@ def runPipeline(
 
 
 if __name__ == "__main__":
-    # single-image input: provide Path or 1-key dict
-    # multi-image input:  provide dict with "front" + at least one of "left", "right", "back"
-    #                     (set unused views to None or comment them out)
-
-
-    if False:
-        inpImages = {
-            "front": Path("frontal-view--stylized-faceted-low-poly.png"),
-            "left":  Path("left-view--stylized-faceted-low-poly.png"),
-            "back":  Path("back-view--stylized-faceted-low-poly.png"),
-        }
-
     inpImages = {
         "front": Path("aligned_for_tripo/front_aligned.png"),
         "left":  Path("aligned_for_tripo/left_aligned.png"),
         "back":  Path("aligned_for_tripo/back_aligned.png"),
     }
 
-    # False -> P2-20260801   (faceLimit defaults: 2000 single / 6000 multi)
-    # True  -> v3.5-20261108 (omits quad; faceLimit None or >= 20000)
     useV35 = False
 
-    # biped presets (max 5 per call): 
-    #   preset:idle, preset:walk, preset:run, preset:jump, preset:slash, preset:fall, preset:climb, preset:dive
     runPipeline(
         inpImages=inpImages,
         dirOut=None,           # auto-resolved as out-NN-{p2|v35}-{hash6}
+        pthCustomMesh=None,    # optional: Path("custom_faceted.fbx") after Blender edits
         useV35=useV35,
-        faceLimit=None,
-        isQuad=False,
+        faceLimit=3500,
+        isQuad=True,           # forces fbx across mesh, rig, and retarget steps
         lstAnimPresets=[
             "preset:idle",
             "preset:walk",
