@@ -636,9 +636,9 @@ def runPipeline(
 
 if __name__ == "__main__":
     inpImages = {
-        "front": Path("aligned_for_tripo/front_aligned.png"),
-        "left":  Path("aligned_for_tripo/left_aligned.png"),
-        "back":  Path("aligned_for_tripo/back_aligned.png"),
+        "front": Path("character-01/aligned/front_aligned.png"),
+        "left":  Path("character-01/aligned/left_aligned.png"),
+        "back":  Path("character-01/aligned/back_aligned.png"),
     }
 
     useV35 = False
@@ -648,7 +648,8 @@ if __name__ == "__main__":
         dirOut=None,           # auto-resolved as out-NN-{p2|v35}-{hash6}
         pthCustomMesh=None,    # optional: Path("custom_faceted.fbx") after Blender edits
         useV35=useV35,
-        faceLimit=3500,
+        # faceLimit=3500,
+        faceLimit=2500,
         isQuad=True,           # forces fbx across mesh, rig, and retarget steps
         lstAnimPresets=[
             "preset:idle",

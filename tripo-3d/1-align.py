@@ -329,14 +329,14 @@ def align_multiview_set(
 
 if __name__ == "__main__":
     dctRaw = {
-        "front": Path("frontal-view--stylized-faceted-low-poly.png"),
-        "left":  Path("left-view--stylized-faceted-low-poly.png"),
-        "back":  Path("back-view--stylized-faceted-low-poly.png"),
+        "front": Path("character-01/stylized/frontal-view--stylized-faceted-low-poly.png"),
+        "left":  Path("character-01/stylized/left-view--stylized-faceted-low-poly.png"),
+        "back":  Path("character-01/stylized/back-view--stylized-faceted-low-poly.png"),
     }
 
     align_multiview_set(
         dctRawPaths=dctRaw,
-        outDir=Path("aligned_for_tripo"),
+        outDir=Path("../aligned"),
         minCanvasSize=1024,   # 926x926 front is padded cleanly onto 1024x1024 with scale=1.0000
         bgMode="unify_gray",  # "unify_gray" | "rembg_white" | "rembg_alpha"
         preferPng=True,
